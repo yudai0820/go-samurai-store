@@ -70,7 +70,10 @@ func main() {
 		api.GET("/home", handler.GetHomePageProductsHandler)
 
 		api.POST("/users", handler.RegisterUserHandler)
+
 		api.POST("/inquiries", handler.CreateInquiryHandler)
+
+		api.POST("/orders/webhook", handler.StripeWebhookHandler)
 
 		auth := api.Group("/auth")
 		{
@@ -84,6 +87,8 @@ func main() {
 		authorized.Use(middleware.AuthMiddleware())
 		{
 			authorized.GET("/users/me", handler.GetUserMeHandler)
+
+			authorized.POST("/orders/checkout", handler.CreateCheckoutSessionHandler)
 		}
 
 		// 管理者権限が必要なルートグループ
