@@ -26,6 +26,8 @@ type ProductListItem struct {
 	Price     int       `json:"price"`
 	Stock     int       `json:"stock"`
 	ImageURL  *string   `json:"image_url"` // NULL許容
+	ReviewAvg   float64   `json:"review_avg"`
+	ReviewCount int       `json:"review_count"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -63,6 +65,8 @@ type HomePageProduct struct {
 	Name     string  `json:"name"`
 	Price    int     `json:"price"`
 	ImageURL *string `json:"image_url"`
+	ReviewAvg   float64 `json:"review_avg"`
+	ReviewCount int     `json:"review_count"`
 }
 
 // トップページ全体のレスポンスを表す構造体
@@ -99,14 +103,12 @@ func GetProductsHandler(c *gin.Context) {
 	var orderByClause string
 	switch sort {
 	case "priceAsc": // 価格が安い順
-		orderByClause = "ORDER BY price ASC"
-	case "priceDesc": // 価格が高い順
-		orderByClause = "ORDER BY price DESC"
+		orderByClause = "ORDER BY p.price ASC"
 	case "new": // 新着順
-		orderByClause = "ORDER BY created_at DESC"
+		orderByClause = "ORDER BY p.created_at DESC"
 	default:
 		// 上記以外はデフォルトの新着順にする
-		orderByClause = "ORDER BY created_at DESC"
+		orderByClause = "ORDER BY p.created_at DESC"
 	}
 
 	// クエリパラメータ（?keyword=X）から「検索キーワード」を取得する
@@ -116,7 +118,7 @@ func GetProductsHandler(c *gin.Context) {
 	var whereClause string
 	var whereParams []any // WHERE句用のパラメータを格納するスライス
 	if keyword != "" {
-		whereClause = "WHERE (name LIKE ? OR description LIKE ?)"
+		whereClause = "WHERE (p.name LIKE ? OR p.description LIKE ?)"
 		// パラメータ（%キーワード%）をスライスに追加する
 		likeKeyword := "%" + keyword + "%"
 		whereParams = append(whereParams, likeKeyword, likeKeyword)
@@ -127,7 +129,7 @@ func GetProductsHandler(c *gin.Context) {
 
 	// 商品の総数を取得するSQL文を実行する
 	var totalItems int
-	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM products %s", whereClause)
+	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM products AS p %s", whereClause)
 	// whereParams...でスライスの内容を展開してQueryRow()メソッドに渡す
 	err = db.QueryRow(countQuery, whereParams...).Scan(&totalItems)
 	if err != nil {
@@ -143,14 +145,18 @@ func GetProductsHandler(c *gin.Context) {
 	// 商品一覧を取得するSQL文を準備する
 	query := fmt.Sprintf(`
 			SELECT
-				id,
-				name,
-				price,
-				stock,
-				image_url,
-				updated_at
-			FROM products
+				p.id,
+				p.name,
+				p.price,
+				p.stock,
+				p.image_url,
+				p.updated_at,
+				COALESCE(ROUND(AVG(r.score), 1), 0.0) AS review_avg,
+				COALESCE(COUNT(r.id), 0) AS review_count
+			FROM products AS p
+			LEFT JOIN reviews AS r ON p.id = r.product_id
 			%s
+			GROUP BY p.id, p.name, p.price, p.stock, p.image_url, p.updated_at
 			%s
 			LIMIT ? OFFSET ?
 		`, whereClause, orderByClause) // %sの部分に変数whereClauseとorderByClauseが挿入される
@@ -184,6 +190,8 @@ func GetProductsHandler(c *gin.Context) {
 			&p.Stock,
 			&imageUrl,
 			&p.UpdatedAt,
+			&p.ReviewAvg,
+			&p.ReviewCount,
 		); err != nil {
 			log.Printf("商品データのスキャンエラー: %v", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "サーバーエラーが発生しました"})
@@ -336,6 +344,8 @@ func GetHomePageProductsHandler(c *gin.Context) {
 			if imageUrl.Valid {
 				p.ImageURL = &imageUrl.String
 			}
+			p.ReviewAvg = 0.0 // おすすめ商品（Pick Up）では平均評価は不要なので0.0で初期化
+			p.ReviewCount = 0 // おすすめ商品（Pick Up）ではレビュー数は不要なので0で初期化
 			pickUp = append(pickUp, p)
 		}
 		pickUpErr = rows.Err()
@@ -346,12 +356,16 @@ func GetHomePageProductsHandler(c *gin.Context) {
 		defer wg.Done()
 		query := `
 			SELECT
-				id,
-				name,
-				price,
-				image_url
-			FROM products
-			ORDER BY created_at DESC
+				p.id,
+				p.name,
+				p.price,
+				p.image_url,
+				COALESCE(ROUND(AVG(r.score), 1), 0.0) AS review_avg,
+				COALESCE(COUNT(r.id), 0) AS review_count
+			FROM products AS p
+			LEFT JOIN reviews AS r ON p.id = r.product_id
+			GROUP BY p.id, p.name, p.price, p.image_url, p.created_at
+			ORDER BY p.created_at DESC
 			LIMIT 4
 		`
 		rows, err := db.Query(query)
@@ -365,7 +379,14 @@ func GetHomePageProductsHandler(c *gin.Context) {
 		for rows.Next() {
 			var p HomePageProduct
 			var imageUrl sql.NullString
-			if err := rows.Scan(&p.ID, &p.Name, &p.Price, &imageUrl); err != nil {
+			if err := rows.Scan(
+				&p.ID,
+				&p.Name,
+				&p.Price,
+				&imageUrl,
+				&p.ReviewAvg,
+				&p.ReviewCount,
+			); err != nil {
 				log.Printf("新着商品スキャンエラー: %v", err)
 				newArrivalErr = err
 				return
@@ -384,12 +405,16 @@ func GetHomePageProductsHandler(c *gin.Context) {
 		// ORDER BY RAND()を使ってランダムに取得する
 		query := `
 			SELECT
-				id,
-				name,
-				price,
-				image_url
-			FROM products
-			WHERE is_featured = true
+				p.id,
+				p.name,
+				p.price,
+				p.image_url,
+				COALESCE(ROUND(AVG(r.score), 1), 0.0) AS review_avg,
+				COALESCE(COUNT(r.id), 0) AS review_count
+			FROM products AS p
+			LEFT JOIN reviews AS r ON p.id = r.product_id
+			WHERE p.is_featured = true
+			GROUP BY p.id, p.name, p.price, p.image_url
 			ORDER BY RAND()
 			LIMIT 4
 		`
@@ -404,7 +429,14 @@ func GetHomePageProductsHandler(c *gin.Context) {
 		for rows.Next() {
 			var p HomePageProduct
 			var imageUrl sql.NullString
-			if err := rows.Scan(&p.ID, &p.Name, &p.Price, &imageUrl); err != nil {
+			if err := rows.Scan(
+				&p.ID,
+				&p.Name,
+				&p.Price,
+				&imageUrl,
+				&p.ReviewAvg,
+				&p.ReviewCount,
+			); err != nil {
 				log.Printf("注目商品スキャンエラー: %v", err)
 				hotItemsErr = err
 				return
