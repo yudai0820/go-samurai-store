@@ -87,8 +87,11 @@ func main() {
 		authorized.Use(middleware.AuthMiddleware())
 		{
 			authorized.GET("/users/me", handler.GetUserMeHandler)
+			authorized.PUT("/users", handler.UpdateUserHandler)
+			authorized.PUT("/users/password", handler.UpdatePasswordHandler)
 
 			authorized.POST("/orders/checkout", handler.CreateCheckoutSessionHandler)
+			authorized.GET("/orders", handler.GetOrdersHandler)
 		}
 
 		// 管理者権限が必要なルートグループ
